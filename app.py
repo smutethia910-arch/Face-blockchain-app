@@ -4,22 +4,20 @@ from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
 
 app = Flask(__name__)
-CORS(app)  # Allows your GitHub Pages frontend to connect
+# Explicitly allow all origins, headers, and methods (fixes POST network errors)
+CORS(app, resources={r"/*": {"origins": "*"}}, allow_headers=["Content-Type"], methods=["GET", "POST", "OPTIONS"])
 
 DB_NAME = "users.db"
-
 
 def get_db_connection():
     conn = sqlite3.connect(DB_NAME)
     conn.row_factory = sqlite3.Row
     return conn
 
-
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    # 1. Table for Admins and Clients
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -31,7 +29,6 @@ def init_db():
         )
     """)
 
-    # ---> [ADDED PART 1] Table for each client's registered door users <---
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS door_users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -44,7 +41,6 @@ def init_db():
         )
     """)
 
-    # Pre-load initial accounts (set smutethia910 as admin)
     initial_users = [
         ("Admin", "0700000000", "smutethia910@gmail.com", generate_password_hash("mutesh40"), "admin"),
         ("Joshyll Kim", "0711111111", "joshyllkim@gmail.com", generate_password_hash("kimathi30"), "client"),
@@ -59,19 +55,15 @@ def init_db():
     conn.commit()
     conn.close()
 
-
 init_db()
-
 
 @app.route("/", methods=["GET"])
 def home():
     return jsonify({"status": "Backend is running!"})
 
-
-# 1. Login Route: Verifies credentials and tells the frontend which dashboard to load
 @app.route("/login", methods=["POST"])
 def login():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     email = data.get("email", "").strip().lower()
     password = data.get("password", "")
 
@@ -86,7 +78,6 @@ def login():
     conn.close()
 
     if user and check_password_hash(user["password_hash"], password):
-        # Decide redirect page based on role
         redirect_page = "admin.html" if user["role"] == "admin" else "dashboard.html"
         return jsonify({
             "message": "Login successful!",
@@ -101,11 +92,9 @@ def login():
 
     return jsonify({"error": "Invalid email or password."}), 401
 
-
-# 2. Add Client Route: Called from your admin.html form
 @app.route("/add-client", methods=["POST"])
 def add_client():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     name = data.get("name", "").strip()
     phone = data.get("phone", "").strip()
     email = data.get("email", "").strip().lower()
@@ -127,9 +116,9 @@ def add_client():
         return jsonify({"message": f"Client {name} added successfully!"}), 201
     except sqlite3.IntegrityError:
         return jsonify({"error": "Email is already registered."}), 409
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
-
-# 3. Get Clients Route: Loads registered clients into your admin.html table
 @app.route("/clients", methods=["GET"])
 def get_clients():
     conn = get_db_connection()
@@ -138,14 +127,11 @@ def get_clients():
     ).fetchall()
     conn.close()
 
-    client_list = [dict(row) for row in clients]
-    return jsonify({"clients": client_list}), 200
+    return jsonify({"clients": [dict(row) for row in clients]}), 200
 
-
-# ---> [ADDED PART 2] Routes to save and load a client's door users <---
 @app.route("/add-door-user", methods=["POST"])
 def add_door_user():
-    data = request.get_json() or {}
+    data = request.get_json(silent=True) or {}
     client_id = data.get("client_id")
     name = data.get("name", "").strip()
     phone = data.get("phone", "").strip()
@@ -154,15 +140,17 @@ def add_door_user():
     if not client_id or not name or not phone or not id_number:
         return jsonify({"error": "All fields are required."}), 400
 
-    conn = get_db_connection()
-    conn.execute(
-        "INSERT INTO door_users (client_id, name, phone, id_number) VALUES (?, ?, ?, ?)",
-        (client_id, name, phone, id_number),
-    )
-    conn.commit()
-    conn.close()
-    return jsonify({"message": f"{name} registered successfully!"}), 201
-
+    try:
+        conn = get_db_connection()
+        conn.execute(
+            "INSERT INTO door_users (client_id, name, phone, id_number) VALUES (?, ?, ?, ?)",
+            (client_id, name, phone, id_number),
+        )
+        conn.commit()
+        conn.close()
+        return jsonify({"message": f"{name} registered successfully!"}), 201
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 @app.route("/door-users/<int:client_id>", methods=["GET"])
 def get_door_users(client_id):
@@ -173,7 +161,6 @@ def get_door_users(client_id):
     ).fetchall()
     conn.close()
     return jsonify({"members": [dict(row) for row in members]}), 200
-
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
