@@ -19,7 +19,7 @@ def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
 
-    # Updated users table with name, phone, and role ('admin' or 'client')
+    # 1. Table for Admins and Clients
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS users (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -28,6 +28,19 @@ def init_db():
             email TEXT NOT NULL UNIQUE,
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL DEFAULT 'client'
+        )
+    """)
+
+    # ---> [ADDED PART 1] Table for each client's registered door users <---
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS door_users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_id INTEGER NOT NULL,
+            name TEXT NOT NULL,
+            phone TEXT NOT NULL,
+            id_number TEXT NOT NULL,
+            registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES users(id)
         )
     """)
 
@@ -127,6 +140,39 @@ def get_clients():
 
     client_list = [dict(row) for row in clients]
     return jsonify({"clients": client_list}), 200
+
+
+# ---> [ADDED PART 2] Routes to save and load a client's door users <---
+@app.route("/add-door-user", methods=["POST"])
+def add_door_user():
+    data = request.get_json() or {}
+    client_id = data.get("client_id")
+    name = data.get("name", "").strip()
+    phone = data.get("phone", "").strip()
+    id_number = data.get("id_number", "").strip()
+
+    if not client_id or not name or not phone or not id_number:
+        return jsonify({"error": "All fields are required."}), 400
+
+    conn = get_db_connection()
+    conn.execute(
+        "INSERT INTO door_users (client_id, name, phone, id_number) VALUES (?, ?, ?, ?)",
+        (client_id, name, phone, id_number),
+    )
+    conn.commit()
+    conn.close()
+    return jsonify({"message": f"{name} registered successfully!"}), 201
+
+
+@app.route("/door-users/<int:client_id>", methods=["GET"])
+def get_door_users(client_id):
+    conn = get_db_connection()
+    members = conn.execute(
+        "SELECT name, phone, id_number, registered_at FROM door_users WHERE client_id = ? ORDER BY id DESC",
+        (client_id,),
+    ).fetchall()
+    conn.close()
+    return jsonify({"members": [dict(row) for row in members]}), 200
 
 
 if __name__ == "__main__":
