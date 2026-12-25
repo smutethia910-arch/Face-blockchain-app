@@ -1,13 +1,20 @@
+import os
+import base64
 import sqlite3
+import tempfile
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.utils import secure_filename
+from deepface import DeepFace
 
 app = Flask(__name__)
 # Explicitly allow all origins, headers, and methods (fixes POST network errors)
 CORS(app, resources={r"/*": {"origins": "*"}}, allow_headers=["Content-Type"], methods=["GET", "POST", "OPTIONS"])
 
 DB_NAME = "users.db"
+KNOWN_USERS_DIR = "known_users"
+os.makedirs(KNOWN_USERS_DIR, exist_ok=True)
 
 def get_db_connection():
     conn = sqlite3.connect(DB_NAME)
@@ -161,6 +168,95 @@ def get_door_users(client_id):
     ).fetchall()
     conn.close()
     return jsonify({"members": [dict(row) for row in members]}), 200
+
+# =========================================================================
+# NEW ROUTE 1: Save uploaded photo from dashboard.html into known_users/
+# =========================================================================
+@app.route("/upload-user-photo", methods=["POST"])
+def upload_user_photo():
+    if "photo" not in request.files:
+        return jsonify({"error": "No photo file provided."}), 400
+
+    file = request.files["photo"]
+    requested_name = request.form.get("filename", file.filename or "")
+
+    if not requested_name:
+        return jsonify({"error": "Invalid filename."}), 400
+
+    # Ensure safe lowercase filename ending in .jpg (e.g., solomon.jpg)
+    clean_base = secure_filename(os.path.splitext(requested_name)[0]).lower()
+    final_filename = f"{clean_base}.jpg"
+    save_path = os.path.join(KNOWN_USERS_DIR, final_filename)
+
+    try:
+        file.save(save_path)
+        return jsonify({
+            "message": f"Photo saved as {final_filename}!",
+            "filename": final_filename
+        }), 200
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
+
+# =========================================================================
+# NEW ROUTE 2: Compare live snapshot from verify.html against known_users/
+# =========================================================================
+@app.route("/verify-face", methods=["POST"])
+def verify_face():
+    data = request.get_json(silent=True) or {}
+    image_data = data.get("image", "")
+
+    if not image_data or "," not in image_data:
+        return jsonify({"match": False, "message": "No valid image received."}), 400
+
+    try:
+        header, encoded = image_data.split(",", 1)
+        image_bytes = base64.b64decode(encoded)
+
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as temp_file:
+            temp_file.write(image_bytes)
+            temp_image_path = temp_file.name
+
+        matched_first_name = None
+        for filename in os.listdir(KNOWN_USERS_DIR):
+            if filename.lower().endswith((".jpg", ".jpeg", ".png")):
+                known_path = os.path.join(KNOWN_USERS_DIR, filename)
+                result = DeepFace.verify(
+                    img1_path=temp_image_path,
+                    img2_path=known_path,
+                    enforce_detection=False
+                )
+                if result.get("verified"):
+                    matched_first_name = os.path.splitext(filename)[0].capitalize()
+                    break
+
+        os.remove(temp_image_path)
+
+        if matched_first_name:
+            # Optional: Look up matching user's phone in door_users for OTP dispatch
+            conn = get_db_connection()
+            user_row = conn.execute(
+                "SELECT name, phone FROM door_users WHERE LOWER(name) LIKE ? LIMIT 1",
+                (f"{matched_first_name.lower()}%",)
+            ).fetchone()
+            conn.close()
+
+            display_name = user_row["name"] if user_row else matched_first_name
+            phone = user_row["phone"] if user_row else None
+
+            return jsonify({
+                "match": True,
+                "user": display_name,
+                "phone": phone,
+                "message": f"Face Verified: Welcome, {display_name}!"
+            }), 200
+
+        return jsonify({
+            "match": False,
+            "message": "Face not recognized. Please try again."
+        }), 200
+
+    except Exception as e:
+        return jsonify({"match": False, "message": f"Server error: {str(e)}"}), 500
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
