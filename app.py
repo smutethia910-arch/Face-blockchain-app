@@ -304,7 +304,7 @@ def verify_face():
 
         matched_first_name, best_score = find_best_face_match(live_hist)
 
-                if matched_first_name and best_score >= 0.45:
+        if matched_first_name and best_score >= 0.45:
             conn = get_db_connection()
             user_row = conn.execute(
                 "SELECT name, phone FROM door_users WHERE LOWER(name) LIKE ? LIMIT 1",
