@@ -2,7 +2,7 @@ import os
 import base64
 import sqlite3
 import tempfile
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -44,6 +44,15 @@ def init_db():
             phone TEXT NOT NULL,
             id_number TEXT NOT NULL,
             registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (client_id) REFERENCES users(id)
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS user_photos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            client_id INTEGER NOT NULL,
+            filename TEXT NOT NULL UNIQUE,
             FOREIGN KEY (client_id) REFERENCES users(id)
         )
     """)
@@ -129,9 +138,13 @@ def add_client():
 @app.route("/clients", methods=["GET"])
 def get_clients():
     conn = get_db_connection()
-    clients = conn.execute(
-        "SELECT id, name, phone, email FROM users WHERE role = 'client'"
-    ).fetchall()
+    clients = conn.execute("""
+        SELECT u.id, u.name, u.phone, u.email, COUNT(d.id) AS user_count
+        FROM users u
+        LEFT JOIN door_users d ON u.id = d.client_id
+        WHERE u.role = 'client'
+        GROUP BY u.id, u.name, u.phone, u.email
+    """).fetchall()
     conn.close()
 
     return jsonify({"clients": [dict(row) for row in clients]}), 200
@@ -170,7 +183,7 @@ def get_door_users(client_id):
     return jsonify({"members": [dict(row) for row in members]}), 200
 
 # =========================================================================
-# NEW ROUTE 1: Save uploaded photo from dashboard.html into known_users/
+# 1. Save uploaded photo from dashboard.html into known_users/
 # =========================================================================
 @app.route("/upload-user-photo", methods=["POST"])
 def upload_user_photo():
@@ -179,17 +192,26 @@ def upload_user_photo():
 
     file = request.files["photo"]
     requested_name = request.form.get("filename", file.filename or "")
+    client_id = str(request.form.get("client_id", "")).strip()
 
     if not requested_name:
         return jsonify({"error": "Invalid filename."}), 400
 
-    # Ensure safe lowercase filename ending in .jpg (e.g., solomon.jpg)
     clean_base = secure_filename(os.path.splitext(requested_name)[0]).lower()
     final_filename = f"{clean_base}.jpg"
     save_path = os.path.join(KNOWN_USERS_DIR, final_filename)
 
     try:
         file.save(save_path)
+        if client_id:
+            conn = get_db_connection()
+            conn.execute(
+                "INSERT OR REPLACE INTO user_photos (client_id, filename) VALUES (?, ?)",
+                (client_id, final_filename)
+            )
+            conn.commit()
+            conn.close()
+
         return jsonify({
             "message": f"Photo saved as {final_filename}!",
             "filename": final_filename
@@ -198,7 +220,30 @@ def upload_user_photo():
         return jsonify({"error": str(e)}), 500
 
 # =========================================================================
-# NEW ROUTE 2: Compare live snapshot from verify.html against known_users/
+# 2. Admin routes to list & serve saved photos per member
+# =========================================================================
+@app.route("/client-photos/<int:client_id>", methods=["GET"])
+def get_client_photos(client_id):
+    conn = get_db_connection()
+    rows = conn.execute(
+        "SELECT filename FROM user_photos WHERE client_id = ?",
+        (client_id,)
+    ).fetchall()
+    conn.close()
+
+    existing = [
+        r["filename"] for r in rows
+        if os.path.exists(os.path.join(KNOWN_USERS_DIR, r["filename"]))
+    ]
+    return jsonify({"photos": existing}), 200
+
+@app.route("/known-photos/<filename>", methods=["GET"])
+def serve_known_photo(filename):
+    safe_name = secure_filename(filename)
+    return send_from_directory(KNOWN_USERS_DIR, safe_name)
+
+# =========================================================================
+# 3. Compare live snapshot from verify.html against known_users/
 # =========================================================================
 @app.route("/verify-face", methods=["POST"])
 def verify_face():
@@ -232,31 +277,6 @@ def verify_face():
         os.remove(temp_image_path)
 
         if matched_first_name:
-            # Optional: Look up matching user's phone in door_users for OTP dispatch
             conn = get_db_connection()
             user_row = conn.execute(
                 "SELECT name, phone FROM door_users WHERE LOWER(name) LIKE ? LIMIT 1",
-                (f"{matched_first_name.lower()}%",)
-            ).fetchone()
-            conn.close()
-
-            display_name = user_row["name"] if user_row else matched_first_name
-            phone = user_row["phone"] if user_row else None
-
-            return jsonify({
-                "match": True,
-                "user": display_name,
-                "phone": phone,
-                "message": f"Face Verified: Welcome, {display_name}!"
-            }), 200
-
-        return jsonify({
-            "match": False,
-            "message": "Face not recognized. Please try again."
-        }), 200
-
-    except Exception as e:
-        return jsonify({"match": False, "message": f"Server error: {str(e)}"}), 500
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
