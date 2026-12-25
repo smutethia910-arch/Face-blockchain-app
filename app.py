@@ -88,17 +88,24 @@ def extract_face_hist(image_path):
     if img is None:
         return None
     gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(50, 50))
-    if len(faces) > 0:
-        x, y, w, h = max(faces, key=lambda f: f.item(2) * f.item(3))
-        roi = gray[y:y+h, x:x+w]
+
+    if face_cascade is not None:
+        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(50, 50))
+        if len(faces) > 0:
+            x, y, w, h = max(faces, key=lambda f: f.item(2) * f.item(3))
+            roi = gray[y:y+h, x:x+w]
+        else:
+            roi = gray
     else:
-        roi = gray
+        h, w = gray.shape
+        roi = gray[int(h*0.15):int(h*0.85), int(w*0.2):int(w*0.8)]
+
     roi = cv2.resize(roi, (128, 128))
     roi = cv2.equalizeHist(roi)
     hist = cv2.calcHist([roi], [0], None, [64], [0, 256])
     cv2.normalize(hist, hist)
     return hist
+
 
 @app.route("/", methods=["GET"])
 def home():
