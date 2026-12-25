@@ -16,7 +16,10 @@ DB_NAME = "users.db"
 KNOWN_USERS_DIR = "known_users"
 os.makedirs(KNOWN_USERS_DIR, exist_ok=True)
 
-face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+face_cascade = None
+if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
+    face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
+
 
 def get_db_connection():
     conn = sqlite3.connect(DB_NAME)
