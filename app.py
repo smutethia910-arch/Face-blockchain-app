@@ -2,19 +2,21 @@ import os
 import base64
 import sqlite3
 import tempfile
+import cv2
+import numpy as np
 from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
-from deepface import DeepFace
 
 app = Flask(__name__)
-# Explicitly allow all origins, headers, and methods (fixes POST network errors)
 CORS(app, resources={r"/*": {"origins": "*"}}, allow_headers=["Content-Type"], methods=["GET", "POST", "OPTIONS"])
 
 DB_NAME = "users.db"
 KNOWN_USERS_DIR = "known_users"
 os.makedirs(KNOWN_USERS_DIR, exist_ok=True)
+
+face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
 
 def get_db_connection():
     conn = sqlite3.connect(DB_NAME)
@@ -72,6 +74,26 @@ def init_db():
     conn.close()
 
 init_db()
+
+def get_first_part(text, sep="."):
+    return next(iter(text.rsplit(sep, 1)), "")
+
+def extract_face_hist(image_path):
+    img = cv2.imread(image_path)
+    if img is None:
+        return None
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(50, 50))
+    if len(faces) > 0:
+        x, y, w, h = max(faces, key=lambda f: f.item(2) * f.item(3))
+        roi = gray[y:y+h, x:x+w]
+    else:
+        roi = gray
+    roi = cv2.resize(roi, (128, 128))
+    roi = cv2.equalizeHist(roi)
+    hist = cv2.calcHist([roi], [0], None, [64], [0, 256])
+    cv2.normalize(hist, hist)
+    return hist
 
 @app.route("/", methods=["GET"])
 def home():
@@ -182,9 +204,6 @@ def get_door_users(client_id):
     conn.close()
     return jsonify({"members": [dict(row) for row in members]}), 200
 
-# =========================================================================
-# 1. Save uploaded photo from dashboard.html into known_users/
-# =========================================================================
 @app.route("/upload-user-photo", methods=["POST"])
 def upload_user_photo():
     if "photo" not in request.files:
@@ -197,7 +216,8 @@ def upload_user_photo():
     if not requested_name:
         return jsonify({"error": "Invalid filename."}), 400
 
-    clean_base = secure_filename(os.path.splitext(requested_name)[0]).lower()
+    base_name = get_first_part(requested_name, ".")
+    clean_base = secure_filename(base_name).lower()
     final_filename = f"{clean_base}.jpg"
     save_path = os.path.join(KNOWN_USERS_DIR, final_filename)
 
@@ -219,9 +239,6 @@ def upload_user_photo():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-# =========================================================================
-# 2. Admin routes to list & serve saved photos per member
-# =========================================================================
 @app.route("/client-photos/<int:client_id>", methods=["GET"])
 def get_client_photos(client_id):
     conn = get_db_connection()
@@ -242,9 +259,22 @@ def serve_known_photo(filename):
     safe_name = secure_filename(filename)
     return send_from_directory(KNOWN_USERS_DIR, safe_name)
 
-# =========================================================================
-# 3. Compare live snapshot from verify.html against known_users/
-# =========================================================================
+def find_best_face_match(live_hist):
+    best_score = 0.0
+    matched_name = None
+
+    for filename in os.listdir(KNOWN_USERS_DIR):
+        if filename.lower().endswith((".jpg", ".jpeg", ".png")):
+            known_path = os.path.join(KNOWN_USERS_DIR, filename)
+            known_hist = extract_face_hist(known_path)
+            if known_hist is not None:
+                score = cv2.compareHist(live_hist, known_hist, cv2.HISTCMP_CORREL)
+                if score > best_score:
+                    best_score = score
+                    matched_name = get_first_part(filename, ".").capitalize()
+
+    return matched_name, best_score
+
 @app.route("/verify-face", methods=["POST"])
 def verify_face():
     data = request.get_json(silent=True) or {}
@@ -261,22 +291,39 @@ def verify_face():
             temp_file.write(image_bytes)
             temp_image_path = temp_file.name
 
-        matched_first_name = None
-        for filename in os.listdir(KNOWN_USERS_DIR):
-            if filename.lower().endswith((".jpg", ".jpeg", ".png")):
-                known_path = os.path.join(KNOWN_USERS_DIR, filename)
-                result = DeepFace.verify(
-                    img1_path=temp_image_path,
-                    img2_path=known_path,
-                    enforce_detection=False
-                )
-                if result.get("verified"):
-                    matched_first_name = os.path.splitext(filename)[0].capitalize()
-                    break
-
+        live_hist = extract_face_hist(temp_image_path)
         os.remove(temp_image_path)
 
-        if matched_first_name:
+        if live_hist is None:
+            return jsonify({"match": False, "message": "Could not read camera frame."}), 400
+
+        matched_first_name, best_score = find_best_face_match(live_hist)
+
+        if matched_first_name and best_score >= 0.65:
             conn = get_db_connection()
             user_row = conn.execute(
                 "SELECT name, phone FROM door_users WHERE LOWER(name) LIKE ? LIMIT 1",
+                (f"{matched_first_name.lower()}%",)
+            ).fetchone()
+            conn.close()
+
+            display_name = user_row["name"] if user_row else matched_first_name
+            phone = user_row["phone"] if user_row else None
+
+            return jsonify({
+                "match": True,
+                "user": display_name,
+                "phone": phone,
+                "message": f"Face Verified: Welcome, {display_name}!"
+            }), 200
+
+        return jsonify({
+            "match": False,
+            "message": "Face not recognized. Please try again."
+        }), 200
+
+    except Exception as e:
+        return jsonify({"match": False, "message": f"Server error: {str(e)}"}), 500
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=5000, debug=True)
