@@ -304,13 +304,14 @@ def verify_face():
 
         matched_first_name, best_score = find_best_face_match(live_hist)
 
-        if matched_first_name and best_score >= 0.65:
+                if matched_first_name and best_score >= 0.45:
             conn = get_db_connection()
             user_row = conn.execute(
                 "SELECT name, phone FROM door_users WHERE LOWER(name) LIKE ? LIMIT 1",
                 (f"{matched_first_name.lower()}%",)
             ).fetchone()
             conn.close()
+
 
             display_name = user_row["name"] if user_row else matched_first_name
             phone = user_row["phone"] if user_row else None
