@@ -22,9 +22,11 @@ if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
 
 
 def get_db_connection():
-    conn = sqlite3.connect(DB_NAME)
+    conn = sqlite3.connect(DB_NAME, timeout=30.0, check_same_thread=False)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
     return conn
+
 
 def init_db():
     conn = get_db_connection()
