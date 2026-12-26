@@ -1,6 +1,4 @@
 import os
-import hashlib
-from datetime import datetime, timezone
 import psycopg2
 from psycopg2.extras import RealDictCursor
 import cloudinary.uploader
@@ -9,14 +7,17 @@ from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from face_verification import CLOUDINARY_FOLDER, get_first_part, verify_base64_face
+from blockchain import add_access_block, get_client_chain
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}}, allow_headers=["Content-Type"], methods=["GET", "POST", "OPTIONS"])
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
+
 def get_db_connection():
     return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
+
 
 def init_db():
     if not DATABASE_URL:
@@ -88,29 +89,14 @@ def init_db():
     cursor.close()
     conn.close()
 
+
 init_db()
 
-def record_blockchain_log(cursor, client_id, user_name, phone, status):
-    cursor.execute("SELECT current_hash FROM access_logs ORDER BY id DESC LIMIT 1")
-    last_row = cursor.fetchone()
-    previous_hash = last_row["current_hash"] if last_row else "0" * 64
-
-    timestamp_str = datetime.now(timezone.utc).isoformat()
-    raw_block = f"{previous_hash}|{client_id}|{user_name}|{phone}|{status}|{timestamp_str}"
-    current_hash = hashlib.sha256(raw_block.encode("utf-8")).hexdigest()
-
-    cursor.execute(
-        """
-        INSERT INTO access_logs (client_id, user_name, phone, status, previous_hash, current_hash)
-        VALUES (%s, %s, %s, %s, %s, %s)
-        """,
-        (client_id, user_name, phone, status, previous_hash, current_hash)
-    )
-    return current_hash
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({"status": "Backend is running with Neon PostgreSQL & Cloudinary!"})
+    return jsonify({"status": "Backend is running with Neon PostgreSQL, Cloudinary & Blockchain!"})
+
 
 @app.route("/login", methods=["POST"])
 def login():
@@ -146,6 +132,7 @@ def login():
 
     return jsonify({"error": "Invalid email or password."}), 401
 
+
 @app.route("/add-client", methods=["POST"])
 def add_client():
     data = request.get_json(silent=True) or {}
@@ -175,6 +162,7 @@ def add_client():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
 @app.route("/clients", methods=["GET"])
 def get_clients():
     conn = get_db_connection()
@@ -191,6 +179,7 @@ def get_clients():
     conn.close()
 
     return jsonify({"clients": [dict(row) for row in clients]}), 200
+
 
 @app.route("/add-door-user", methods=["POST"])
 def add_door_user():
@@ -217,6 +206,7 @@ def add_door_user():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
 @app.route("/door-users/<int:client_id>", methods=["GET"])
 def get_door_users(client_id):
     conn = get_db_connection()
@@ -229,6 +219,7 @@ def get_door_users(client_id):
     cursor.close()
     conn.close()
     return jsonify({"members": [dict(row) for row in members]}), 200
+
 
 @app.route("/upload-user-photo", methods=["POST"])
 def upload_user_photo():
@@ -277,6 +268,7 @@ def upload_user_photo():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
+
 @app.route("/client-photos/<int:client_id>", methods=["GET"])
 def get_client_photos(client_id):
     conn = get_db_connection()
@@ -290,6 +282,7 @@ def get_client_photos(client_id):
     conn.close()
 
     return jsonify({"photos": [r["filename"] for r in rows]}), 200
+
 
 @app.route("/verify-face", methods=["POST"])
 def verify_face():
@@ -317,9 +310,9 @@ def verify_face():
 
             display_name = user_row["name"] if user_row else matched_first_name
             phone = user_row["phone"] if user_row else None
-            client_id = user_row["client_id"] if user_row else None
+                        client_id = user_row["client_id"] if user_row else None
 
-            block_hash = record_blockchain_log(cursor, client_id, display_name, phone, "Granted")
+            block_hash = add_access_block(cursor, client_id, display_name, phone, "Granted")
             conn.commit()
             cursor.close()
             conn.close()
@@ -332,7 +325,7 @@ def verify_face():
                 "message": f"Face Verified: Welcome, {display_name}!"
             }), 200
 
-        record_blockchain_log(cursor, None, "Unknown", None, "Denied")
+        add_access_block(cursor, None, "Unknown", None, "Denied")
         conn.commit()
         cursor.close()
         conn.close()
@@ -350,20 +343,10 @@ def verify_face():
 def get_access_logs(client_id):
     conn = get_db_connection()
     cursor = conn.cursor()
-    cursor.execute(
-        """
-        SELECT id, user_name, phone, status, previous_hash, current_hash, accessed_at
-        FROM access_logs
-        WHERE client_id = %s
-        ORDER BY id DESC
-        LIMIT 50
-        """,
-        (client_id,)
-    )
-    logs = cursor.fetchall()
+    logs, chain_valid = get_client_chain(cursor, client_id)
     cursor.close()
     conn.close()
-    return jsonify({"logs": [dict(row) for row in logs]}), 200
+    return jsonify({"logs": logs, "chain_valid": chain_valid}), 200
 
 
 if __name__ == "__main__":
