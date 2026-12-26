@@ -1,40 +1,34 @@
 import os
-import base64
-import sqlite3
-import tempfile
-import cv2
-import numpy as np
-from flask import Flask, jsonify, request, send_from_directory
+import hashlib
+from datetime import datetime, timezone
+import psycopg2
+from psycopg2.extras import RealDictCursor
+import cloudinary.uploader
+from flask import Flask, jsonify, request
 from flask_cors import CORS
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
+from face_verification import CLOUDINARY_FOLDER, get_first_part, verify_base64_face
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}}, allow_headers=["Content-Type"], methods=["GET", "POST", "OPTIONS"])
 
-DB_NAME = "users.db"
-KNOWN_USERS_DIR = "known_users"
-os.makedirs(KNOWN_USERS_DIR, exist_ok=True)
-
-face_cascade = None
-if hasattr(cv2, "CascadeClassifier") and hasattr(cv2, "data"):
-    face_cascade = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
-
+DATABASE_URL = os.environ.get("DATABASE_URL")
 
 def get_db_connection():
-    conn = sqlite3.connect(DB_NAME, timeout=30.0, check_same_thread=False)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL;")
-    return conn
-
+    return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
 
 def init_db():
+    if not DATABASE_URL:
+        print("WARNING: DATABASE_URL is not set.")
+        return
+
     conn = get_db_connection()
     cursor = conn.cursor()
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id SERIAL PRIMARY KEY,
             name TEXT NOT NULL,
             phone TEXT,
             email TEXT NOT NULL UNIQUE,
@@ -45,22 +39,33 @@ def init_db():
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS door_users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            client_id INTEGER NOT NULL,
+            id SERIAL PRIMARY KEY,
+            client_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
             name TEXT NOT NULL,
             phone TEXT NOT NULL,
             id_number TEXT NOT NULL,
-            registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-            FOREIGN KEY (client_id) REFERENCES users(id)
+            registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS user_photos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            client_id INTEGER NOT NULL,
-            filename TEXT NOT NULL UNIQUE,
-            FOREIGN KEY (client_id) REFERENCES users(id)
+            id SERIAL PRIMARY KEY,
+            client_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            filename TEXT NOT NULL UNIQUE
+        )
+    """)
+
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS access_logs (
+            id SERIAL PRIMARY KEY,
+            client_id INTEGER,
+            user_name TEXT NOT NULL,
+            phone TEXT,
+            status TEXT NOT NULL,
+            previous_hash TEXT NOT NULL,
+            current_hash TEXT NOT NULL,
+            accessed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
 
@@ -71,45 +76,41 @@ def init_db():
 
     for name, phone, email, pw_hash, role in initial_users:
         cursor.execute(
-            "INSERT OR IGNORE INTO users (name, phone, email, password_hash, role) VALUES (?, ?, ?, ?, ?)",
+            """
+            INSERT INTO users (name, phone, email, password_hash, role)
+            VALUES (%s, %s, %s, %s, %s)
+            ON CONFLICT (email) DO NOTHING
+            """,
             (name, phone, email.lower(), pw_hash, role),
         )
 
     conn.commit()
+    cursor.close()
     conn.close()
 
 init_db()
 
-def get_first_part(text, sep="."):
-    return next(iter(text.rsplit(sep, 1)), "")
+def record_blockchain_log(cursor, client_id, user_name, phone, status):
+    cursor.execute("SELECT current_hash FROM access_logs ORDER BY id DESC LIMIT 1")
+    last_row = cursor.fetchone()
+    previous_hash = last_row["current_hash"] if last_row else "0" * 64
 
-def extract_face_hist(image_path):
-    img = cv2.imread(image_path)
-    if img is None:
-        return None
-    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    timestamp_str = datetime.now(timezone.utc).isoformat()
+    raw_block = f"{previous_hash}|{client_id}|{user_name}|{phone}|{status}|{timestamp_str}"
+    current_hash = hashlib.sha256(raw_block.encode("utf-8")).hexdigest()
 
-    if face_cascade is not None:
-        faces = face_cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(50, 50))
-        if len(faces) > 0:
-            x, y, w, h = max(faces, key=lambda f: f.item(2) * f.item(3))
-            roi = gray[y:y+h, x:x+w]
-        else:
-            roi = gray
-    else:
-        h, w = gray.shape
-        roi = gray[int(h*0.15):int(h*0.85), int(w*0.2):int(w*0.8)]
-
-    roi = cv2.resize(roi, (128, 128))
-    roi = cv2.equalizeHist(roi)
-    hist = cv2.calcHist([roi], [0], None, [64], [0, 256])
-    cv2.normalize(hist, hist)
-    return hist
-
+    cursor.execute(
+        """
+        INSERT INTO access_logs (client_id, user_name, phone, status, previous_hash, current_hash)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (client_id, user_name, phone, status, previous_hash, current_hash)
+    )
+    return current_hash
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({"status": "Backend is running!"})
+    return jsonify({"status": "Backend is running with Neon PostgreSQL & Cloudinary!"})
 
 @app.route("/login", methods=["POST"])
 def login():
@@ -121,10 +122,13 @@ def login():
         return jsonify({"error": "Email and password are required."}), 400
 
     conn = get_db_connection()
-    user = conn.execute(
-        "SELECT id, name, phone, email, password_hash, role FROM users WHERE email = ?",
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, name, phone, email, password_hash, role FROM users WHERE email = %s",
         (email,),
-    ).fetchone()
+    )
+    user = cursor.fetchone()
+    cursor.close()
     conn.close()
 
     if user and check_password_hash(user["password_hash"], password):
@@ -157,14 +161,16 @@ def add_client():
 
     try:
         conn = get_db_connection()
-        conn.execute(
-            "INSERT INTO users (name, phone, email, password_hash, role) VALUES (?, ?, ?, ?, 'client')",
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO users (name, phone, email, password_hash, role) VALUES (%s, %s, %s, %s, 'client')",
             (name, phone, email, hashed_pw),
         )
         conn.commit()
+        cursor.close()
         conn.close()
         return jsonify({"message": f"Client {name} added successfully!"}), 201
-    except sqlite3.IntegrityError:
+    except psycopg2.IntegrityError:
         return jsonify({"error": "Email is already registered."}), 409
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -172,13 +178,16 @@ def add_client():
 @app.route("/clients", methods=["GET"])
 def get_clients():
     conn = get_db_connection()
-    clients = conn.execute("""
+    cursor = conn.cursor()
+    cursor.execute("""
         SELECT u.id, u.name, u.phone, u.email, COUNT(d.id) AS user_count
         FROM users u
         LEFT JOIN door_users d ON u.id = d.client_id
         WHERE u.role = 'client'
         GROUP BY u.id, u.name, u.phone, u.email
-    """).fetchall()
+    """)
+    clients = cursor.fetchall()
+    cursor.close()
     conn.close()
 
     return jsonify({"clients": [dict(row) for row in clients]}), 200
@@ -196,11 +205,13 @@ def add_door_user():
 
     try:
         conn = get_db_connection()
-        conn.execute(
-            "INSERT INTO door_users (client_id, name, phone, id_number) VALUES (?, ?, ?, ?)",
+        cursor = conn.cursor()
+        cursor.execute(
+            "INSERT INTO door_users (client_id, name, phone, id_number) VALUES (%s, %s, %s, %s)",
             (client_id, name, phone, id_number),
         )
         conn.commit()
+        cursor.close()
         conn.close()
         return jsonify({"message": f"{name} registered successfully!"}), 201
     except Exception as e:
@@ -209,10 +220,13 @@ def add_door_user():
 @app.route("/door-users/<int:client_id>", methods=["GET"])
 def get_door_users(client_id):
     conn = get_db_connection()
-    members = conn.execute(
-        "SELECT name, phone, id_number, registered_at FROM door_users WHERE client_id = ? ORDER BY id DESC",
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT name, phone, id_number, registered_at FROM door_users WHERE client_id = %s ORDER BY id DESC",
         (client_id,),
-    ).fetchall()
+    )
+    members = cursor.fetchall()
+    cursor.close()
     conn.close()
     return jsonify({"members": [dict(row) for row in members]}), 200
 
@@ -230,23 +244,35 @@ def upload_user_photo():
 
     base_name = get_first_part(requested_name, ".")
     clean_base = secure_filename(base_name).lower()
-    final_filename = f"{clean_base}.jpg"
-    save_path = os.path.join(KNOWN_USERS_DIR, final_filename)
 
     try:
-        file.save(save_path)
+        upload_result = cloudinary.uploader.upload(
+            file,
+            folder=CLOUDINARY_FOLDER,
+            public_id=clean_base,
+            overwrite=True,
+            resource_type="image"
+        )
+        photo_url = upload_result["secure_url"]
+
         if client_id:
             conn = get_db_connection()
-            conn.execute(
-                "INSERT OR REPLACE INTO user_photos (client_id, filename) VALUES (?, ?)",
-                (client_id, final_filename)
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                INSERT INTO user_photos (client_id, filename)
+                VALUES (%s, %s)
+                ON CONFLICT (filename) DO UPDATE SET client_id = EXCLUDED.client_id
+                """,
+                (client_id, photo_url)
             )
             conn.commit()
+            cursor.close()
             conn.close()
 
         return jsonify({
-            "message": f"Photo saved as {final_filename}!",
-            "filename": final_filename
+            "message": f"Photo saved permanently for {clean_base}!",
+            "url": photo_url
         }), 200
     except Exception as e:
         return jsonify({"error": str(e)}), 500
@@ -254,38 +280,16 @@ def upload_user_photo():
 @app.route("/client-photos/<int:client_id>", methods=["GET"])
 def get_client_photos(client_id):
     conn = get_db_connection()
-    rows = conn.execute(
-        "SELECT filename FROM user_photos WHERE client_id = ?",
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT filename FROM user_photos WHERE client_id = %s",
         (client_id,)
-    ).fetchall()
+    )
+    rows = cursor.fetchall()
+    cursor.close()
     conn.close()
 
-    existing = [
-        r["filename"] for r in rows
-        if os.path.exists(os.path.join(KNOWN_USERS_DIR, r["filename"]))
-    ]
-    return jsonify({"photos": existing}), 200
-
-@app.route("/known-photos/<filename>", methods=["GET"])
-def serve_known_photo(filename):
-    safe_name = secure_filename(filename)
-    return send_from_directory(KNOWN_USERS_DIR, safe_name)
-
-def find_best_face_match(live_hist):
-    best_score = 0.0
-    matched_name = None
-
-    for filename in os.listdir(KNOWN_USERS_DIR):
-        if filename.lower().endswith((".jpg", ".jpeg", ".png")):
-            known_path = os.path.join(KNOWN_USERS_DIR, filename)
-            known_hist = extract_face_hist(known_path)
-            if known_hist is not None:
-                score = cv2.compareHist(live_hist, known_hist, cv2.HISTCMP_CORREL)
-                if score > best_score:
-                    best_score = score
-                    matched_name = get_first_part(filename, ".").capitalize()
-
-    return matched_name, best_score
+    return jsonify({"photos": [r["filename"] for r in rows]}), 200
 
 @app.route("/verify-face", methods=["POST"])
 def verify_face():
@@ -296,39 +300,42 @@ def verify_face():
         return jsonify({"match": False, "message": "No valid image received."}), 400
 
     try:
-        header, encoded = image_data.split(",", 1)
-        image_bytes = base64.b64decode(encoded)
+        is_match, matched_first_name, best_score, error_msg = verify_base64_face(image_data)
 
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".jpg") as temp_file:
-            temp_file.write(image_bytes)
-            temp_image_path = temp_file.name
+        if error_msg:
+            return jsonify({"match": False, "message": error_msg}), 400
 
-        live_hist = extract_face_hist(temp_image_path)
-        os.remove(temp_image_path)
+        conn = get_db_connection()
+        cursor = conn.cursor()
 
-        if live_hist is None:
-            return jsonify({"match": False, "message": "Could not read camera frame."}), 400
-
-        matched_first_name, best_score = find_best_face_match(live_hist)
-
-        if matched_first_name and best_score >= 0.45:
-            conn = get_db_connection()
-            user_row = conn.execute(
-                "SELECT name, phone FROM door_users WHERE LOWER(name) LIKE ? LIMIT 1",
+        if is_match:
+            cursor.execute(
+                "SELECT client_id, name, phone FROM door_users WHERE LOWER(name) LIKE %s LIMIT 1",
                 (f"{matched_first_name.lower()}%",)
-            ).fetchone()
-            conn.close()
-
+            )
+            user_row = cursor.fetchone()
 
             display_name = user_row["name"] if user_row else matched_first_name
             phone = user_row["phone"] if user_row else None
+            client_id = user_row["client_id"] if user_row else None
+
+            block_hash = record_blockchain_log(cursor, client_id, display_name, phone, "Granted")
+            conn.commit()
+            cursor.close()
+            conn.close()
 
             return jsonify({
                 "match": True,
                 "user": display_name,
                 "phone": phone,
+                "block_hash": block_hash,
                 "message": f"Face Verified: Welcome, {display_name}!"
             }), 200
+
+        record_blockchain_log(cursor, None, "Unknown", None, "Denied")
+        conn.commit()
+        cursor.close()
+        conn.close()
 
         return jsonify({
             "match": False,
@@ -337,6 +344,27 @@ def verify_face():
 
     except Exception as e:
         return jsonify({"match": False, "message": f"Server error: {str(e)}"}), 500
+
+
+@app.route("/access-logs/<int:client_id>", methods=["GET"])
+def get_access_logs(client_id):
+    conn = get_db_connection()
+    cursor = conn.cursor()
+    cursor.execute(
+        """
+        SELECT id, user_name, phone, status, previous_hash, current_hash, accessed_at
+        FROM access_logs
+        WHERE client_id = %s
+        ORDER BY id DESC
+        LIMIT 50
+        """,
+        (client_id,)
+    )
+    logs = cursor.fetchall()
+    cursor.close()
+    conn.close()
+    return jsonify({"logs": [dict(row) for row in logs]}), 200
+
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
