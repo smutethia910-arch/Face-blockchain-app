@@ -300,7 +300,7 @@ def verify_face():
             user_row = cursor.fetchone()
 
             display_name = user_row["name"] if user_row else matched_first_name
-                        client_id = user_row["client_id"] if user_row else None
+            client_id = user_row["client_id"] if user_row else None
 
             otp_code, expires_in, sms_sent = generate_and_store_otp(cursor, client_id, display_name, phone)
             block_hash = add_access_block(cursor, client_id, display_name, phone, "Face Verified - OTP Sent")
