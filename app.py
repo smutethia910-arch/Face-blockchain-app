@@ -8,16 +8,15 @@ from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
 from face_verification import CLOUDINARY_FOLDER, get_first_part, verify_base64_face
 from blockchain import add_access_block, get_client_chain
+from otp_service import init_otp_table, generate_and_store_otp, verify_keypad_otp
 
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}}, allow_headers=["Content-Type"], methods=["GET", "POST", "OPTIONS"])
 
 DATABASE_URL = os.environ.get("DATABASE_URL")
 
-
 def get_db_connection():
     return psycopg2.connect(DATABASE_URL, cursor_factory=RealDictCursor)
-
 
 def init_db():
     if not DATABASE_URL:
@@ -70,6 +69,8 @@ def init_db():
         )
     """)
 
+    init_otp_table(cursor)
+
     initial_users = [
         ("Admin", "0700000000", "smutethia910@gmail.com", generate_password_hash("mutesh40"), "admin"),
         ("Joshyll Kim", "0711111111", "joshyllkim@gmail.com", generate_password_hash("kimathi30"), "client"),
@@ -89,14 +90,11 @@ def init_db():
     cursor.close()
     conn.close()
 
-
 init_db()
-
 
 @app.route("/", methods=["GET"])
 def home():
-    return jsonify({"status": "Backend is running with Neon PostgreSQL, Cloudinary & Blockchain!"})
-
+    return jsonify({"status": "Backend is running with Neon, Cloudinary, Blockchain & Africa's Talking OTP!"})
 
 @app.route("/login", methods=["POST"])
 def login():
@@ -132,7 +130,6 @@ def login():
 
     return jsonify({"error": "Invalid email or password."}), 401
 
-
 @app.route("/add-client", methods=["POST"])
 def add_client():
     data = request.get_json(silent=True) or {}
@@ -162,7 +159,6 @@ def add_client():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/clients", methods=["GET"])
 def get_clients():
     conn = get_db_connection()
@@ -179,7 +175,6 @@ def get_clients():
     conn.close()
 
     return jsonify({"clients": [dict(row) for row in clients]}), 200
-
 
 @app.route("/add-door-user", methods=["POST"])
 def add_door_user():
@@ -206,7 +201,6 @@ def add_door_user():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/door-users/<int:client_id>", methods=["GET"])
 def get_door_users(client_id):
     conn = get_db_connection()
@@ -219,7 +213,6 @@ def get_door_users(client_id):
     cursor.close()
     conn.close()
     return jsonify({"members": [dict(row) for row in members]}), 200
-
 
 @app.route("/upload-user-photo", methods=["POST"])
 def upload_user_photo():
@@ -268,7 +261,6 @@ def upload_user_photo():
     except Exception as e:
         return jsonify({"error": str(e)}), 500
 
-
 @app.route("/client-photos/<int:client_id>", methods=["GET"])
 def get_client_photos(client_id):
     conn = get_db_connection()
@@ -282,7 +274,6 @@ def get_client_photos(client_id):
     conn.close()
 
     return jsonify({"photos": [r["filename"] for r in rows]}), 200
-
 
 @app.route("/verify-face", methods=["POST"])
 def verify_face():
@@ -309,20 +300,29 @@ def verify_face():
             user_row = cursor.fetchone()
 
             display_name = user_row["name"] if user_row else matched_first_name
-            phone = user_row["phone"] if user_row else None
                         client_id = user_row["client_id"] if user_row else None
 
-            block_hash = add_access_block(cursor, client_id, display_name, phone, "Granted")
+            otp_code, expires_in, sms_sent = generate_and_store_otp(cursor, client_id, display_name, phone)
+            block_hash = add_access_block(cursor, client_id, display_name, phone, "Face Verified - OTP Sent")
             conn.commit()
             cursor.close()
             conn.close()
+
+            status_msg = (
+                f"Face Verified: Welcome, {display_name}! OTP sent to {phone}."
+                if sms_sent
+                else f"Face Verified: Welcome, {display_name}! Enter your OTP."
+            )
 
             return jsonify({
                 "match": True,
                 "user": display_name,
                 "phone": phone,
+                "sms_sent": sms_sent,
+                "otp": otp_code,
+                "expires_in": expires_in,
                 "block_hash": block_hash,
-                "message": f"Face Verified: Welcome, {display_name}!"
+                "message": status_msg
             }), 200
 
         add_access_block(cursor, None, "Unknown", None, "Denied")
@@ -338,6 +338,40 @@ def verify_face():
     except Exception as e:
         return jsonify({"match": False, "message": f"Server error: {str(e)}"}), 500
 
+@app.route("/verify-otp", methods=["POST"])
+def verify_otp():
+    data = request.get_json(silent=True) or {}
+    otp_code = data.get("otp", "")
+
+    if not otp_code:
+        return jsonify({"unlock": False, "message": "OTP code is required."}), 400
+
+    conn = get_db_connection()
+    cursor = conn.cursor()
+
+    is_valid, user_row, message = verify_keypad_otp(cursor, otp_code)
+
+    if is_valid:
+        add_access_block(
+            cursor,
+            user_row["client_id"],
+            user_row["user_name"],
+            user_row["phone"],
+            "Unlocked (Face + OTP)"
+        )
+        conn.commit()
+        cursor.close()
+        conn.close()
+        return jsonify({
+            "unlock": True,
+            "user": user_row["user_name"],
+            "message": message
+        }), 200
+
+    conn.commit()
+    cursor.close()
+    conn.close()
+    return jsonify({"unlock": False, "message": message}), 401
 
 @app.route("/access-logs/<int:client_id>", methods=["GET"])
 def get_access_logs(client_id):
@@ -347,7 +381,6 @@ def get_access_logs(client_id):
     cursor.close()
     conn.close()
     return jsonify({"logs": logs, "chain_valid": chain_valid}), 200
-
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000, debug=True)
