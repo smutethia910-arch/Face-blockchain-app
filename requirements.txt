@@ -6,4 +6,6 @@ numpy
 cloudinary
 psycopg2-binary
 werkzeug
+africastalking
+
 
