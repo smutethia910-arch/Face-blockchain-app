@@ -1,10 +1,43 @@
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
+import africastalking
 
-OTP_EXPIRY_SECONDS = 120  # Code stays valid for 2 minutes
+OTP_EXPIRY_SECONDS = 120
+
+AT_USERNAME = os.environ.get("AT_USERNAME", "sandbox")
+AT_API_KEY = os.environ.get("AT_API_KEY")
+
+sms_client = None
+if AT_API_KEY:
+    africastalking.initialize(AT_USERNAME, AT_API_KEY)
+    sms_client = africastalking.SMS
+
+def format_kenyan_phone(phone):
+    if not phone:
+        return None
+    cleaned = str(phone).strip().replace(" ", "").replace("-", "")
+    if cleaned.startswith("+254"):
+        return cleaned
+    if cleaned.startswith("254"):
+        return f"+{cleaned}"
+    if cleaned.startswith("0") and len(cleaned) == 10:
+        return f"+254{cleaned[1:]}"
+    return cleaned
+
+def send_otp_sms(phone, user_name, otp_code):
+    formatted_phone = format_kenyan_phone(phone)
+    if not formatted_phone or not sms_client:
+        return False, "SMS not configured or user has no phone number."
+
+    message = f"Hello {user_name}, your Smart Door OTP is {otp_code}. Valid for 2 minutes."
+    try:
+        response = sms_client.send(message, [formatted_phone])
+        return True, response
+    except Exception as e:
+        return False, str(e)
 
 def init_otp_table(cursor):
-    """Creates the active_otps table in Neon PostgreSQL if it does not exist."""
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS active_otps (
             id SERIAL PRIMARY KEY,
@@ -19,12 +52,9 @@ def init_otp_table(cursor):
     """)
 
 def generate_and_store_otp(cursor, client_id, user_name, phone):
-    """Generates a secure 6-digit OTP and saves it to Neon PostgreSQL."""
-    # Generate a 6-digit numeric code (e.g., "482910")
     otp_code = f"{secrets.randbelow(1000000):06d}"
     expires_at = datetime.now(timezone.utc) + timedelta(seconds=OTP_EXPIRY_SECONDS)
 
-    # Invalidate any older unused OTPs for this user so only the newest code works
     cursor.execute(
         "UPDATE active_otps SET is_used = TRUE WHERE user_name = %s AND is_used = FALSE",
         (user_name,)
@@ -38,10 +68,10 @@ def generate_and_store_otp(cursor, client_id, user_name, phone):
         (client_id, user_name, phone, otp_code, expires_at)
     )
 
-    return otp_code, OTP_EXPIRY_SECONDS
+    sms_sent, sms_info = send_otp_sms(phone, user_name, otp_code)
+    return otp_code, OTP_EXPIRY_SECONDS, sms_sent
 
 def verify_keypad_otp(cursor, otp_code):
-    """Checks if a submitted 6-digit OTP is valid, unused, and not expired."""
     clean_code = str(otp_code).strip()
     now_utc = datetime.now(timezone.utc)
 
@@ -64,6 +94,5 @@ def verify_keypad_otp(cursor, otp_code):
         cursor.execute("UPDATE active_otps SET is_used = TRUE WHERE id = %s", (row["id"],))
         return False, None, "OTP code has expired. Please scan your face again."
 
-    # Mark as used immediately so it cannot be replayed
     cursor.execute("UPDATE active_otps SET is_used = TRUE WHERE id = %s", (row["id"],))
     return True, row, "OTP verified! Door unlocked."
