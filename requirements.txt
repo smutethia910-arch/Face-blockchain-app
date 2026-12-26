@@ -1,7 +1,9 @@
 flask
 flask-cors
-werkzeug
 gunicorn
-opencv-python-headless>=4.10.0.84
+opencv-python-headless
 numpy
+cloudinary
+psycopg2-binary
+werkzeug
 
